@@ -1,4 +1,4 @@
-# 配信準備ランチャー (無料版) publish手順
+﻿# 配信準備ランチャー (無料版) publish手順
 # 実行後、Inno Setupで HaishinJunbiLauncher.iss をコンパイルするとインストーラーができる。
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot
