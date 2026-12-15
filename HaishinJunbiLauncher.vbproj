@@ -1,0 +1,22 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>WinExe</OutputType>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <UseWindowsForms>true</UseWindowsForms>
+    <RootNamespace>HaishinJunbiLauncher</RootNamespace>
+    <AssemblyName>HaishinJunbiLauncher</AssemblyName>
+    <StartupObject>HaishinJunbiLauncher.Program</StartupObject>
+    <MyType>Empty</MyType>
+    <OptionStrict>On</OptionStrict>
+    <OptionExplicit>On</OptionExplicit>
+    <OptionInfer>On</OptionInfer>
+    <Nullable>disable</Nullable>
+    <Version>1.0.0</Version>
+    <AssemblyVersion>1.0.0.0</AssemblyVersion>
+    <FileVersion>1.0.0.0</FileVersion>
+    <Product>配信準備ランチャー (無料版)</Product>
+    <Description>配信ソフトをワンクリックでまとめて起動・終了する「配信準備ランチャー」無料版</Description>
+    <Company>oogamiyuta</Company>
+    <Copyright>Copyright (c) 2026 oogamiyuta</Copyright>
+  </PropertyGroup>
+</Project>

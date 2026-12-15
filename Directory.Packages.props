@@ -1,0 +1,9 @@
+<Project>
+  <PropertyGroup>
+    <ManagePackageVersionsCentrally>true</ManagePackageVersionsCentrally>
+    <CentralPackageTransitivePinningEnabled>true</CentralPackageTransitivePinningEnabled>
+  </PropertyGroup>
+  <!-- 現在は外部NuGetパッケージ不使用。追加時はここにPackageVersionを集約する。 -->
+  <ItemGroup>
+  </ItemGroup>
+</Project>

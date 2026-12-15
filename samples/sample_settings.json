@@ -1,0 +1,38 @@
+{
+  "CurrentSet": {
+    "Name": "配信セット(サンプル)",
+    "Entries": [
+      {
+        "Id": "sample-obs",
+        "Name": "OBS Studio",
+        "ExePath": "C:\\Tools\\OBS\\obs64.exe",
+        "Arguments": "",
+        "WorkingDirectory": "",
+        "DelaySeconds": 0,
+        "Enabled": true,
+        "Note": "架空のサンプルパスです。自分の環境に合わせて書き換えてください。"
+      },
+      {
+        "Id": "sample-yomiage",
+        "Name": "読み上げソフト",
+        "ExePath": "C:\\Tools\\Yomiage\\yomiage.exe",
+        "Arguments": "",
+        "WorkingDirectory": "",
+        "DelaySeconds": 3,
+        "Enabled": true,
+        "Note": ""
+      },
+      {
+        "Id": "sample-discord",
+        "Name": "Discord",
+        "ExePath": "C:\\Tools\\Discord\\Discord.exe",
+        "Arguments": "",
+        "WorkingDirectory": "",
+        "DelaySeconds": 2,
+        "Enabled": true,
+        "Note": ""
+      }
+    ]
+  },
+  "SkipAlreadyRunning": true
+}
