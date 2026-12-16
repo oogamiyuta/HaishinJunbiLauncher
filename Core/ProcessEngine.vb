@@ -151,6 +151,12 @@ Public Class LaunchResult
     Public Property Started As New List(Of String)()
     Public Property SkippedAlreadyRunning As New List(Of String)()
     Public Property Failed As New List(Of String)()
+    ''' <summary>起動に失敗したエントリID(状態表示の起動失敗用)。</summary>
+    Public Property FailedIds As New List(Of String)()
+    ''' <summary>すでに起動中なのに重ねて起動した(二重起動の可能性)名前。</summary>
+    Public Property DoubleLaunchWarnings As New List(Of String)()
+    ''' <summary>起動直後にプロセスを確認できなかった名前(ランチャー経由等)。</summary>
+    Public Property Unconfirmed As New List(Of String)()
 End Class
 
 Public Class CloseResult
@@ -179,13 +185,17 @@ Public Module LaunchExecutor
                 log?.Invoke($"{entry.Name}: {entry.DelaySeconds}秒待ってから起動します。")
                 delayAction(entry.DelaySeconds)
             End If
-            If skipAlreadyRunning Then
-                Dim existing = runner.FindByExePath(entry.ExePath)
-                If existing.Count > 0 Then
+            Dim existing = runner.FindByExePath(entry.ExePath)
+            If existing.Count > 0 Then
+                If skipAlreadyRunning Then
                     ' 自分が起動したものではないので終了対象には入れない
                     result.SkippedAlreadyRunning.Add(entry.Name)
                     log?.Invoke($"{entry.Name}: すでに起動しているためスキップしました(PID {existing(0)})。")
                     Continue For
+                Else
+                    result.DoubleLaunchWarnings.Add(entry.Name)
+                    log?.Invoke($"{entry.Name}: すでに起動中(PID {existing(0)})です。" &
+                                "重ねて起動するため二重起動になる場合があります。")
                 End If
             End If
             Try
@@ -194,12 +204,20 @@ Public Module LaunchExecutor
                     session.Register(entry.Id, pid)
                     result.Started.Add(entry.Name)
                     log?.Invoke($"{entry.Name}: 起動しました(PID {pid})。")
+                    If Not runner.IsRunning(pid) AndAlso
+                       runner.FindByExePath(entry.ExePath).Count = 0 Then
+                        result.Unconfirmed.Add(entry.Name)
+                        log?.Invoke($"{entry.Name}: 起動直後にプロセスを確認できませんでした。" &
+                                    "ランチャー経由の起動か、すぐに終了した可能性があります。")
+                    End If
                 Else
                     result.Failed.Add(entry.Name)
+                    result.FailedIds.Add(entry.Id)
                     log?.Invoke($"{entry.Name}: 起動できませんでした。")
                 End If
             Catch ex As Exception
                 result.Failed.Add(entry.Name)
+                result.FailedIds.Add(entry.Id)
                 log?.Invoke($"{entry.Name}: 起動に失敗しました({ex.Message})。")
             End Try
         Next
@@ -211,21 +229,18 @@ Public Module LaunchExecutor
                                          session As LaunchedSession,
                                          force As Boolean, forceConfirmed As Boolean,
                                          log As Action(Of String)) As CloseResult
-        Dim result As New CloseResult()
-        If force AndAlso Not forceConfirmed Then
-            result.RefusedNoConfirmation = True
-            log?.Invoke("強制終了は確認が取れていないため実行しませんでした。")
-            Return result
-        End If
+        Return ExecuteCloseLaunched(setData, runner, session, force, forceConfirmed,
+                                    New CloseOptions(), log)
+    End Function
+
+    Public Function ExecuteCloseLaunched(setData As LaunchSet, runner As IProcessRunner,
+                                         session As LaunchedSession,
+                                         force As Boolean, forceConfirmed As Boolean,
+                                         options As CloseOptions,
+                                         log As Action(Of String)) As CloseResult
         session.PruneExited(runner)
-        For Each entry In LaunchPlanner.BuildClosePlan(setData, session.LaunchedIds())
-            Dim pid As Integer
-            If Not session.TryGetPid(entry.Id, pid) Then Continue For
-            If CloseOne(entry.Name, pid, runner, force, result, log) Then
-                session.Remove(entry.Id)
-            End If
-        Next
-        Return result
+        Dim preview = ClosePreviewBuilder.BuildLaunched(setData, runner, session, options)
+        Return ExecuteClosePreview(preview, runner, session, force, forceConfirmed, options, log)
     End Function
 
     ''' <summary>
@@ -235,37 +250,67 @@ Public Module LaunchExecutor
     Public Function ExecuteCloseRegistered(setData As LaunchSet, runner As IProcessRunner,
                                            force As Boolean, forceConfirmed As Boolean,
                                            log As Action(Of String)) As CloseResult
+        Return ExecuteCloseRegistered(setData, runner, force, forceConfirmed,
+                                      New CloseOptions(), log)
+    End Function
+
+    Public Function ExecuteCloseRegistered(setData As LaunchSet, runner As IProcessRunner,
+                                           force As Boolean, forceConfirmed As Boolean,
+                                           options As CloseOptions,
+                                           log As Action(Of String)) As CloseResult
+        Dim preview = ClosePreviewBuilder.BuildRegistered(setData, runner, options)
+        For Each reason In preview.ExcludedReasons
+            log?.Invoke(reason & "。")
+        Next
+        Return ExecuteClosePreview(preview, runner, Nothing, force, forceConfirmed, options, log)
+    End Function
+
+    ''' <summary>
+    ''' 確認済みプレビューのPIDだけを閉じる。正常終了を優先し、
+    ''' 通常終了を依頼して待っても閉じない場合だけ、確認済みの強制終了を行う。
+    ''' </summary>
+    Public Function ExecuteClosePreview(preview As ClosePreview, runner As IProcessRunner,
+                                        session As LaunchedSession,
+                                        force As Boolean, forceConfirmed As Boolean,
+                                        options As CloseOptions,
+                                        log As Action(Of String)) As CloseResult
         Dim result As New CloseResult()
         If force AndAlso Not forceConfirmed Then
             result.RefusedNoConfirmation = True
             log?.Invoke("強制終了は確認が取れていないため実行しませんでした。")
             Return result
         End If
-        For Each entry In LaunchPlanner.BuildRegisteredClosePlan(setData)
-            Dim pids = runner.FindByExePath(entry.ExePath)
-            If pids.Count = 0 Then
-                log?.Invoke($"{entry.Name}: 登録パスと一致する起動中プロセスはありません。")
-                Continue For
+        If preview Is Nothing Then Return result
+        Dim opts = If(options, New CloseOptions())
+        For Each target In preview.Targets
+            If CloseOne(target.Entry.Name, target.Pid, runner, force, opts, result, log) Then
+                If session IsNot Nothing Then session.Remove(target.Entry.Id)
             End If
-            For Each pid In pids
-                CloseOne(entry.Name, pid, runner, force, result, log)
-            Next
         Next
         Return result
     End Function
 
     Private Function CloseOne(name As String, pid As Integer, runner As IProcessRunner,
-                              force As Boolean, result As CloseResult,
+                              force As Boolean, opts As CloseOptions,
+                              result As CloseResult,
                               log As Action(Of String)) As Boolean
         If Not runner.IsRunning(pid) Then
             result.Closed.Add(name)
             log?.Invoke($"{name}: すでに終了しています(PID {pid})。")
             Return True
         End If
-        If runner.CloseGracefully(pid) Then
-            result.Closed.Add(name)
-            log?.Invoke($"{name}: 終了を依頼しました(PID {pid})。")
-            Return True
+        Dim requested = runner.CloseGracefully(pid)
+        If requested Then
+            log?.Invoke($"{name}: 通常終了を依頼しました(PID {pid})。")
+            If WaitForExit(pid, runner, opts) Then
+                result.Closed.Add(name)
+                log?.Invoke($"{name}: 正常に終了しました(PID {pid})。")
+                Return True
+            End If
+            log?.Invoke($"{name}: 通常終了を依頼しましたが、{opts.GracefulWaitSeconds}秒待っても" &
+                        "閉じませんでした(未保存の確認などが出ている場合があります)。")
+        Else
+            log?.Invoke($"{name}: 通常終了を依頼できませんでした(PID {pid})。")
         End If
         If force Then
             If runner.ForceKill(pid) Then
@@ -277,5 +322,18 @@ Public Module LaunchExecutor
         result.Failed.Add(name)
         log?.Invoke($"{name}: 終了できませんでした(PID {pid})。手動で閉じてください。")
         Return False
+    End Function
+
+    Private Function WaitForExit(pid As Integer, runner As IProcessRunner,
+                                 opts As CloseOptions) As Boolean
+        Dim waitMs = Math.Max(0, opts.GracefulWaitSeconds) * 1000
+        Dim pollMs = Math.Max(1, opts.PollMilliseconds)
+        Dim elapsed = 0
+        While runner.IsRunning(pid) AndAlso elapsed < waitMs
+            Dim stepMs = Math.Min(pollMs, waitMs - elapsed)
+            If opts.WaitAction IsNot Nothing Then opts.WaitAction.Invoke(stepMs)
+            elapsed += stepMs
+        End While
+        Return Not runner.IsRunning(pid)
     End Function
 End Module

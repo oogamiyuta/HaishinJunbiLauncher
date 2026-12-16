@@ -29,6 +29,20 @@ Public Class MainForm
     Protected btnCloseLaunched As New Button()
 
     Private _loadingDetail As Boolean = False
+    Private ReadOnly _failedIds As New HashSet(Of String)()
+    Private _statuses As New List(Of EntryStatus)()
+    Private ReadOnly _statusTimer As New System.Windows.Forms.Timer With {.Interval = 5000}
+    Private _busy As Boolean = False
+
+    ''' <summary>一覧の1行(登録+起動状態ランプ)。</summary>
+    Protected Class EntryListItem
+        Public Property Entry As LaunchEntry
+        Public Property Status As EntryStatus
+        Public Overrides Function ToString() As String
+            If Status IsNot Nothing Then Return Status.DisplayText
+            Return Entry.ToString()
+        End Function
+    End Class
 
     Public Sub New()
         Text = $"配信準備ランチャー ({EditionGate.DisplayName})"
@@ -42,6 +56,8 @@ Public Class MainForm
         BuildLayout()
         OnExtensionReady()
         RefreshEntryList(0)
+        AddHandler _statusTimer.Tick, Sub(sender, e) RefreshStatuses()
+        _statusTimer.Start()
         chkSkipRunning.Checked = _settings.SkipAlreadyRunning
         LogLine($"配信準備ランチャー ({EditionGate.DisplayName}) を起動しました。")
         If Not EditionGate.IsPro Then
@@ -134,6 +150,8 @@ Public Class MainForm
         chkSkipRunning.AutoSize = True
         chkSkipRunning.Margin = New Padding(16, 6, 0, 0)
         editBar.Controls.Add(chkSkipRunning)
+        editBar.Controls.Add(MakeButton("起動状態を更新",
+            Sub(sender, e) RefreshStatuses()))
         root.Controls.Add(editBar, 0, 2)
 
         ' 実行ボタン列
@@ -196,11 +214,37 @@ Public Class MainForm
         Return _settings.CurrentSet
     End Function
 
-    Protected Sub RefreshEntryList(selectIndex As Integer)
+    ''' <summary>アプリごとの起動状態(ランプ)を再判定して一覧へ反映する。</summary>
+    Protected Sub RefreshStatuses()
+        If _busy Then Return
+        Dim idx = lstEntries.SelectedIndex
+        _statuses = EntryStatusChecker.CheckAll(
+            CurrentSet(), _runner, _session, _failedIds)
         lstEntries.BeginUpdate()
         lstEntries.Items.Clear()
-        For Each e In CurrentSet().Entries
-            lstEntries.Items.Add(e)
+        For Each status In _statuses
+            lstEntries.Items.Add(New EntryListItem With {
+                .Entry = status.Entry, .Status = status})
+        Next
+        lstEntries.EndUpdate()
+        If lstEntries.Items.Count > 0 AndAlso idx >= 0 Then
+            lstEntries.SelectedIndex = Math.Min(idx, lstEntries.Items.Count - 1)
+        End If
+        UpdateStatus()
+    End Sub
+
+    Protected Function CurrentStatuses() As List(Of EntryStatus)
+        Return _statuses
+    End Function
+
+    Protected Sub RefreshEntryList(selectIndex As Integer)
+        _statuses = EntryStatusChecker.CheckAll(
+            CurrentSet(), _runner, _session, _failedIds)
+        lstEntries.BeginUpdate()
+        lstEntries.Items.Clear()
+        For Each status In _statuses
+            lstEntries.Items.Add(New EntryListItem With {
+                .Entry = status.Entry, .Status = status})
         Next
         lstEntries.EndUpdate()
         If lstEntries.Items.Count > 0 Then
@@ -213,10 +257,13 @@ Public Class MainForm
 
     Protected Sub UpdateStatus()
         Dim enabledCount = CurrentSet().EnabledEntries().Count
-        lblStatus.Text = $"登録 {CurrentSet().Entries.Count}件 / 有効 {enabledCount}件 / 起動中(自アプリ) {_session.Count}件"
+        lblStatus.Text = $"登録 {CurrentSet().Entries.Count}件 / 有効 {enabledCount}件 / " &
+                         EntryStatusChecker.SummaryText(_statuses)
     End Sub
 
-    Private Function SelectedEntry() As LaunchEntry
+    Protected Function SelectedEntry() As LaunchEntry
+        Dim item = TryCast(lstEntries.SelectedItem, EntryListItem)
+        If item IsNot Nothing Then Return item.Entry
         Return TryCast(lstEntries.SelectedItem, LaunchEntry)
     End Function
 
@@ -364,6 +411,10 @@ Public Class MainForm
         End If
         SaveSettingsData()
         btnLaunch.Enabled = False
+        _busy = True
+        For Each entry In CurrentSet().EnabledEntries()
+            _failedIds.Remove(entry.Id)
+        Next
         Try
             Dim setSnapshot = CurrentSet().Clone()
             Dim skip = chkSkipRunning.Checked
@@ -371,62 +422,85 @@ Public Class MainForm
                 setSnapshot, _runner, _session, skip,
                 Sub(seconds) Thread.Sleep(seconds * 1000),
                 Sub(message) LogLineThreadSafe(message)))
+            For Each failedId In result.FailedIds
+                _failedIds.Add(failedId)
+            Next
             LogLine($"まとめて起動が終わりました(起動 {result.Started.Count}件 / " &
                     $"スキップ {result.SkippedAlreadyRunning.Count}件 / 失敗 {result.Failed.Count}件)。")
+            If result.DoubleLaunchWarnings.Count > 0 Then
+                LogLine("二重起動の可能性: " & String.Join("、", result.DoubleLaunchWarnings))
+            End If
+            If result.Unconfirmed.Count > 0 Then
+                LogLine("起動を確認できませんでした: " & String.Join("、", result.Unconfirmed))
+            End If
             AfterLaunch(result)
         Finally
             btnLaunch.Enabled = True
-            UpdateStatus()
+            _busy = False
+            RefreshStatuses()
+            For Each warning In EntryStatusChecker.WarningMessages(_statuses)
+                LogLine("状態警告: " & warning)
+            Next
         End Try
     End Function
 
     Protected Sub CloseLaunched(force As Boolean)
-        If _session.Count = 0 Then
+        _session.PruneExited(_runner)
+        Dim preview = ClosePreviewBuilder.BuildLaunched(
+            CurrentSet(), _runner, _session, New CloseOptions())
+        If Not preview.HasTargets Then
             LogLine("このアプリが起動したソフトはありません。")
+            For Each reason In preview.ExcludedReasons
+                LogLine("  対象外: " & reason)
+            Next
+            RefreshStatuses()
             Return
         End If
-        Dim result = LaunchExecutor.ExecuteCloseLaunched(
-            CurrentSet(), _runner, _session, force, force,
-            Sub(message) LogLine(message))
+        If Not ConfirmClosePreview(preview, force) Then Return
+        Dim result = LaunchExecutor.ExecuteClosePreview(
+            preview, _runner, _session, force, force,
+            New CloseOptions(), Sub(message) LogLine(message))
         LogLine($"終了処理が終わりました(終了 {result.Closed.Count}件 / " &
                 $"強制終了 {result.ForceKilled.Count}件 / 失敗 {result.Failed.Count}件)。")
-        UpdateStatus()
+        RefreshStatuses()
     End Sub
 
     Protected Sub CloseRegistered(force As Boolean)
-        Dim names = CurrentSet().EnabledEntries().Select(Function(en) en.Name).ToList()
-        If names.Count = 0 Then
-            LogLine("有効な登録がありません。")
+        Dim preview = ClosePreviewBuilder.BuildRegistered(
+            CurrentSet(), _runner, New CloseOptions())
+        If Not preview.HasTargets Then
+            LogLine("登録パスと一致する起動中プロセスはありません。")
+            For Each reason In preview.ExcludedReasons
+                LogLine("  対象外: " & reason)
+            Next
+            RefreshStatuses()
             Return
         End If
+        If Not ConfirmClosePreview(preview, force) Then Return
+        Dim result = LaunchExecutor.ExecuteClosePreview(
+            preview, _runner, _session, force, True,
+            New CloseOptions(), Sub(message) LogLine(message))
         Dim action = If(force, "強制終了", "終了")
-        Dim msg = $"次の登録ソフトと一致するプロセスを{action}します。" & vbLf &
-                  String.Join(vbLf, names.Select(Function(n) "・" & n)) & vbLf & vbLf &
-                  "登録パスと一致しないプロセスは対象にしません。よろしいですか?"
-        If MessageBox.Show(Me, msg, "確認", MessageBoxButtons.YesNo,
-                           MessageBoxIcon.Warning) <> DialogResult.Yes Then
-            LogLine($"{action}をキャンセルしました。")
-            Return
-        End If
-        Dim result = LaunchExecutor.ExecuteCloseRegistered(
-            CurrentSet(), _runner, force, True,
-            Sub(message) LogLine(message))
-        _session.Clear()
         LogLine($"{action}処理が終わりました(終了 {result.Closed.Count}件 / " &
                 $"強制終了 {result.ForceKilled.Count}件 / 失敗 {result.Failed.Count}件)。")
-        UpdateStatus()
+        RefreshStatuses()
     End Sub
 
-    Private Sub OnForceClose(sender As Object, e As EventArgs)
-        Dim msg = "強制終了は、通常終了できなかったソフトを無理に閉じます。" & vbLf &
-                  "未保存データが失われる場合があります。対象はこのアプリが起動したものと、" &
-                  "明示登録したパスと一致するものだけです。" & vbLf & vbLf &
-                  "まず「起動したものをまとめて終了」を試しましたか? 続けますか?"
-        If MessageBox.Show(Me, msg, "強制終了の確認", MessageBoxButtons.YesNo,
+    ''' <summary>終了プレビュー(対象PIDと対象外理由)を出して確認する。</summary>
+    Protected Function ConfirmClosePreview(preview As ClosePreview,
+                                           force As Boolean) As Boolean
+        Dim title = If(force, "強制終了の確認(通常終了を優先)", "まとめて終了の確認")
+        If MessageBox.Show(Me, preview.ConfirmationText(force), title,
+                           MessageBoxButtons.YesNo,
                            MessageBoxIcon.Warning) <> DialogResult.Yes Then
-            LogLine("強制終了をキャンセルしました。")
-            Return
+            LogLine("終了をキャンセルしました。")
+            Return False
         End If
+        Return True
+    End Function
+
+    Private Sub OnForceClose(sender As Object, e As EventArgs)
+        _session.PruneExited(_runner)
         If _session.Count > 0 Then
             CloseLaunched(True)
         Else
@@ -448,6 +522,7 @@ Public Class MainForm
     End Sub
 
     Protected Overrides Sub OnFormClosing(e As FormClosingEventArgs)
+        _statusTimer.Stop()
         Try
             ApplyDetail()
             SaveSettingsData()

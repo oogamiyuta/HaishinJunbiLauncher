@@ -34,6 +34,8 @@ Public Module SelfTestRunner
         Public Running As New Dictionary(Of Integer, String)()
         Public FailStartPaths As New HashSet(Of String)()
         Public GracefulFailPids As New HashSet(Of Integer)()
+        Public GracefulNoExitPids As New HashSet(Of Integer)()
+        Public StartExitsImmediatelyPaths As New HashSet(Of String)()
         Private _nextPid As Integer = 1000
 
         Public Function Start(entry As LaunchEntry) As Integer Implements IProcessRunner.Start
@@ -42,7 +44,9 @@ Public Module SelfTestRunner
             End If
             _nextPid += 1
             StartedPaths.Add(entry.ExePath)
-            Running(_nextPid) = entry.ExePath
+            If Not StartExitsImmediatelyPaths.Contains(entry.ExePath) Then
+                Running(_nextPid) = entry.ExePath
+            End If
             Return _nextPid
         End Function
 
@@ -52,6 +56,10 @@ Public Module SelfTestRunner
 
         Public Function CloseGracefully(pid As Integer) As Boolean Implements IProcessRunner.CloseGracefully
             If GracefulFailPids.Contains(pid) Then Return False
+            If GracefulNoExitPids.Contains(pid) Then
+                ClosedPids.Add(pid)
+                Return True
+            End If
             If Not Running.ContainsKey(pid) Then Return False
             Running.Remove(pid)
             ClosedPids.Add(pid)
@@ -263,6 +271,113 @@ Public Module SelfTestRunner
         mock6.Running(802) = "C:\Tools\Yomiage\yomiage.exe"
         CheckEq("終了済み記録を1件掃除", 1, session6.PruneExited(mock6))
         CheckEq("掃除後は1件", 1, session6.Count)
+
+        ' --- 起動状態表示と二重起動・起動失敗の検知 ---
+        Dim mockS As New MockRunner()
+        Dim sessionS As New LaunchedSession()
+        mockS.Running(1101) = "C:\Tools\OBS\obs64.exe"
+        sessionS.Register("a", 1101)
+        mockS.Running(1102) = "C:\Tools\Discord\Discord.exe"
+        mockS.Running(1103) = "C:\Tools\Discord\Discord.exe"
+        Dim statuses = EntryStatusChecker.CheckAll(
+            SampleSet(), mockS, sessionS, {"b"})
+        CheckEq("状態: 自アプリ起動は起動中", EntryRunState.RunningByApp, statuses(0).State)
+        Check("状態: ランプ表示", statuses(0).LampText.Contains("起動中"))
+        Check("状態: 一覧表示にPID", statuses(0).DisplayText.Contains("1101"))
+        CheckEq("状態: 失敗記録は起動失敗", EntryRunState.LaunchFailed, statuses(1).State)
+        CheckEq("状態: 同パス2件は二重起動", EntryRunState.DuplicateRunning, statuses(2).State)
+        CheckEq("状態: 無効は無効", EntryRunState.Disabled, statuses(3).State)
+        CheckEq("状態: 警告は二重と失敗の2件", 2,
+                EntryStatusChecker.WarningMessages(statuses).Count)
+        Check("状態: 概要に二重起動", EntryStatusChecker.SummaryText(statuses).Contains("二重起動 1件"))
+        Dim mockS2 As New MockRunner()
+        mockS2.Running(1201) = "C:\Other\obs64.exe"
+        Dim statusOther = EntryStatusChecker.CheckAll(
+            SampleSet(), mockS2, New LaunchedSession(), Nothing)
+        CheckEq("状態: 同名別パスは未起動", EntryRunState.NotRunning, statusOther(0).State)
+        mockS2.Running(1202) = "C:\Tools\OBS\obs64.exe"
+        Dim statusExisting = EntryStatusChecker.CheckAll(
+            SampleSet(), mockS2, New LaunchedSession(), Nothing)
+        CheckEq("状態: 既存起動を区別", EntryRunState.RunningExisting, statusExisting(0).State)
+
+        ' スキップ無効で重ねて起動したら二重起動警告
+        Dim mockD As New MockRunner()
+        mockD.Running(1301) = "C:\Tools\OBS\obs64.exe"
+        Dim rD = LaunchExecutor.ExecuteLaunch(
+            SampleSet(), mockD, New LaunchedSession(), False, Nothing, Nothing)
+        CheckEq("二重起動警告1件", 1, rD.DoubleLaunchWarnings.Count)
+        CheckEq("二重起動警告の名前", "OBS Studio", rD.DoubleLaunchWarnings(0))
+
+        ' 起動失敗IDと起動直後未確認
+        Dim mockF As New MockRunner()
+        mockF.FailStartPaths.Add("C:\Tools\Yomiage\yomiage.exe")
+        mockF.StartExitsImmediatelyPaths.Add("C:\Tools\Discord\Discord.exe")
+        Dim rF = LaunchExecutor.ExecuteLaunch(
+            SampleSet(), mockF, New LaunchedSession(), False, Nothing, Nothing)
+        Check("失敗IDを記録", rF.FailedIds.Contains("b"))
+        CheckEq("起動直後未確認1件", 1, rF.Unconfirmed.Count)
+
+        ' --- 安全な一括終了プレビューと誤終了防止 ---
+        Dim mockP As New MockRunner()
+        mockP.Running(1401) = "C:\Tools\OBS\obs64.exe"
+        mockP.Running(1402) = "C:\Tools\Discord\Discord.exe"
+        mockP.Running(1403) = "C:\Tools\Off\off.exe"
+        Dim optsP As New CloseOptions With {.OwnPid = 1402, .GracefulWaitSeconds = 0}
+        Dim previewP = ClosePreviewBuilder.BuildRegistered(SampleSet(), mockP, optsP)
+        CheckEq("プレビュー対象は自アプリ除外で1件", 1, previewP.Targets.Count)
+        CheckEq("プレビュー対象PID", 1401, previewP.Targets(0).Pid)
+        Check("プレビューに無効の対象外理由",
+              previewP.ExcludedReasons.Any(Function(r) r.Contains("無効")))
+        Check("プレビューに自アプリの対象外理由",
+              previewP.ExcludedReasons.Any(Function(r) r.Contains("自アプリ")))
+        Check("確認文に対象PIDと通常終了",
+              previewP.ConfirmationText(False).Contains("1401") AndAlso
+              previewP.ConfirmationText(False).Contains("通常終了"))
+        Check("強制確認文に通常終了優先",
+              previewP.ConfirmationText(True).Contains("まず通常終了"))
+        ' 確認後に増えたプロセスはプレビュー実行の対象にならない
+        mockP.Running(1404) = "C:\Tools\OBS\obs64.exe"
+        Dim rP = LaunchExecutor.ExecuteClosePreview(
+            previewP, mockP, Nothing, False, False, optsP, Nothing)
+        CheckEq("プレビュー分だけ終了", 1, rP.Closed.Count)
+        Check("確認後に増えたPIDは残る", mockP.Running.ContainsKey(1404))
+        Check("自アプリPIDは残る", mockP.Running.ContainsKey(1402))
+
+        ' 同じPIDが複数登録に一致しても1回だけ対象にする
+        Dim dupPidSet As New LaunchSet With {.Name = "重複PID"}
+        dupPidSet.Entries.Add(New LaunchEntry With {.Id = "x1", .Name = "A",
+            .ExePath = "C:\Tools\OBS\obs64.exe", .Enabled = True})
+        dupPidSet.Entries.Add(New LaunchEntry With {.Id = "x2", .Name = "B",
+            .ExePath = "C:\Tools\OBS\obs64.exe", .Arguments = "--sub", .Enabled = True})
+        Dim mockDup As New MockRunner()
+        mockDup.Running(1501) = "C:\Tools\OBS\obs64.exe"
+        Dim previewDup = ClosePreviewBuilder.BuildRegistered(
+            dupPidSet, mockDup, New CloseOptions With {.OwnPid = 9999})
+        CheckEq("同一PIDは1件だけ", 1, previewDup.Targets.Count)
+        Check("同一PIDの重複除外理由",
+              previewDup.ExcludedReasons.Any(Function(r) r.Contains("重複除外")))
+
+        ' 通常終了を依頼しても閉じない場合は待ってから失敗/強制終了
+        Dim mockW As New MockRunner()
+        Dim sessionW As New LaunchedSession()
+        LaunchExecutor.ExecuteLaunch(SampleSet(), mockW, sessionW, False, Nothing, Nothing)
+        Dim pidW As Integer
+        sessionW.TryGetPid("a", pidW)
+        mockW.GracefulNoExitPids.Add(pidW)
+        Dim waits As New List(Of Integer)()
+        Dim optsW As New CloseOptions With {
+            .GracefulWaitSeconds = 2, .PollMilliseconds = 500,
+            .WaitAction = Sub(ms) waits.Add(ms)}
+        Dim rW = LaunchExecutor.ExecuteCloseLaunched(
+            SampleSet(), mockW, sessionW, False, False, optsW, Nothing)
+        CheckEq("待っても閉じない1件は失敗", 1, rW.Failed.Count)
+        CheckEq("通常終了で閉じた2件", 2, rW.Closed.Count)
+        CheckEq("待ち時間は合計2000ms", 2000, waits.Sum())
+        Check("閉じないものは強制終了されない", mockW.Running.ContainsKey(pidW))
+        Dim rW2 = LaunchExecutor.ExecuteCloseLaunched(
+            SampleSet(), mockW, sessionW, True, True, optsW, Nothing)
+        CheckEq("確認ありなら待った後に強制終了", 1, rW2.ForceKilled.Count)
+        CheckEq("強制終了後は残りなし", 0, mockW.Running.Count)
 
         ' --- 設定の往復 ---
         Dim settingsPath = Path.Combine(outputDir, "sample_settings.json")
